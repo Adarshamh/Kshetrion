@@ -267,6 +267,206 @@ These are development objectives, not claims of currently available functionalit
 
 Apache License 2.0
 
+
+## 13. Future Enhancement – Kshetrian.AI Chatbot and Deployment
+
+After completing the Kshetrion SLM development, training, evaluation and inference pipelines, the next major goal is to build **Kshetrian.AI**, a conversational AI application powered by the custom-trained Kshetrion SLM.
+
+The objective is to provide a ChatGPT-like interaction experience through a web interface, supported by a custom inference engine, conversation context management and knowledge retrieval.
+
+### 13.1 Target Deployment Architecture
+
+The planned architecture separates the chatbot interface, backend, language model and deployment infrastructure.
+
+```text
+                         USER
+                          |
+                          v
+                  Kshetrian.AI
+                  Chat Interface
+                     Streamlit
+                          |
+                          v
+                   FastAPI Backend
+                          |
+                          v
+                  Inference Pipeline
+                          |
+              +-----------+-----------+
+              |           |           |
+              v           v           v
+         Tokenizer    Context      Generation
+                      Manager       Engine
+                          |           |
+                          v           v
+                    Conversation   KV Cache
+                      History         |
+                                      v
+                              Kshetrion SLM
+                              (15.15M Model)
+                                      |
+                                      v
+                               Generated Response
+                                      |
+                                      v
+                                User Interface
+
+
+                   Deployment Infrastructure
+                   -------------------------
+
+                       GitHub Repository
+                              |
+                              v
+                       GitHub Actions
+                              |
+                    +---------+---------+
+                    |                   |
+                    v                   v
+               Automated Tests     Docker Build
+                    |                   |
+                    +---------+---------+
+                              |
+                              v
+                       Docker Image
+                              |
+                              v
+                      Docker Deployment
+                              |
+                              v
+                    Docker Compose Runtime
+                              |
+                              v
+                       Kshetrian.AI
+```
+
+### 13.2 Components We Will Build
+
+| Component | Technology | Responsibility |
+|---|---|---|
+| Chat Interface | Streamlit | Browser-based conversational interface |
+| Backend API | FastAPI | Handle requests and responses |
+| Inference Engine | Python + PyTorch | Execute the trained SLM |
+| Tokenizer | Custom Kshetrion Tokenizer | Convert text into tokens and back |
+| Generation Engine | PyTorch | Autoregressive text generation |
+| Context Manager | Python | Manage conversation history and context |
+| KV Cache | PyTorch | Improve autoregressive generation efficiency |
+| Knowledge Retrieval | RAG | Retrieve relevant external knowledge |
+| Containerization | Docker | Package the application |
+| Container Orchestration | Docker Compose | Run application services |
+| CI/CD | GitHub Actions | Automate testing, building and deployment |
+
+### 13.3 GitHub Actions CI/CD Workflows
+
+We will use separate GitHub Actions workflows to maintain modularity and simplify maintenance.
+
+Planned workflow structure:
+
+```text
+.github/
+└── workflows/
+    ├── ci.yml
+    ├── tests.yml
+    ├── model-validation.yml
+    ├── docker-build.yml
+    ├── docker-release.yml
+    └── deployment.yml
+```
+
+**Workflow responsibilities:**
+
+| Workflow | Responsibility |
+|---|---|
+| `ci.yml` | Validate source code, dependencies and project configuration |
+| `tests.yml` | Execute unit, integration and numerical tests |
+| `model-validation.yml` | Validate model architecture, checkpoint compatibility and inference |
+| `docker-build.yml` | Build application Docker images |
+| `docker-release.yml` | Publish approved Docker images to GitHub Container Registry (GHCR) |
+| `deployment.yml` | Deploy approved application versions to the target environment |
+
+GitHub Actions will automate software validation and delivery. Model training will remain a separate GPU-based process rather than running as part of ordinary CI/CD workflows.
+
+### 13.4 How Deployment Will Work
+
+The deployment process will follow these stages:
+
+1. **Source Code Management:** Maintain application source code and configuration in the Kshetrion GitHub repository.
+2. **Continuous Integration:** Trigger automated validation and tests whenever relevant changes are pushed.
+3. **Docker Image Creation:** Build a Docker image containing the application and its runtime dependencies.
+4. **Image Publishing:** Publish approved images to GitHub Container Registry.
+5. **Deployment:** Retrieve the approved image and deploy it using Docker Compose.
+6. **Application Startup:** Start the FastAPI backend and Streamlit frontend.
+7. **Health Validation:** Verify application availability and inference service health.
+8. **User Interaction:** Access Kshetrian.AI through a web browser.
+
+**Deployment security:**
+
+- Store credentials and deployment secrets in GitHub Actions Secrets.
+- Never expose access tokens, passwords or private keys in workflow files.
+- Use restricted deployment permissions.
+- Use versioned Docker images.
+- Validate images before deployment.
+
+For deployment to a personal machine, a secure self-hosted GitHub Actions runner or another controlled deployment mechanism will be required. GitHub-hosted runners cannot directly start Docker containers on an offline personal computer.
+
+### 13.5 Deployment Sequence
+
+The planned implementation sequence is:
+
+| Phase | Implementation | Objective |
+|---|---|---|
+| 1 | Complete Kshetrion SLM | Finalize architecture and core implementation |
+| 2 | Training and Evaluation | Train and validate the custom model |
+| 3 | Inference Engine | Enable text generation |
+| 4 | FastAPI Backend | Expose model inference through APIs |
+| 5 | Streamlit Chat Interface | Build the conversational user interface |
+| 6 | Context Management | Support multi-turn conversations |
+| 7 | KV Cache Integration | Improve generation efficiency |
+| 8 | Knowledge Retrieval (RAG) | Integrate external knowledge sources |
+| 9 | Docker Containerization | Package the application |
+| 10 | Docker Compose | Configure application services |
+| 11 | GitHub Actions CI/CD | Automate testing, building and releases |
+| 12 | Deployment | Deploy and validate Kshetrian.AI |
+
+### 13.6 Target User Experience
+
+Kshetrian.AI will provide a conversational interface through which users can:
+
+- Ask questions and receive AI-generated responses.
+- Continue conversations with contextual awareness.
+- Start and manage separate conversations.
+- Access knowledge through retrieval integration.
+- Interact with the custom-trained Kshetrion SLM.
+- Access the application through a web browser.
+
+### 13.7 Technology and Resource Strategy
+
+The project will prioritize free and open-source technologies wherever practical.
+
+| Area | Planned Technology |
+|---|---|
+| Programming Language | Python |
+| Deep Learning | PyTorch |
+| Backend | FastAPI |
+| Frontend | Streamlit |
+| Containerization | Docker |
+| Orchestration | Docker Compose |
+| CI/CD | GitHub Actions |
+| Container Registry | GitHub Container Registry |
+| Version Control | Git and GitHub |
+
+The initial deployment target will be the local Docker environment, with the possibility of extending deployment to a remote server in the future.
+
+**Note:** Kshetrian.AI is a future application built around Kshetrion SLM. It is not a replacement for the core SLM project or its independent machine-learning pipelines.
+
+
+
+
+
+
+
+
+
 ---
 
 **Kshetrion SLM**
