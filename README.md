@@ -265,7 +265,7 @@ These are development objectives, not claims of currently available functionalit
 
 ## 12. License
 
-License information will be added after the project's licensing terms are finalized.
+Apache License 2.0
 
 ---
 
