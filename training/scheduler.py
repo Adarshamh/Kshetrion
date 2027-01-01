@@ -60,7 +60,7 @@ class KshetrionScheduler:
 
             self.max_steps = config.max_steps
             self.warmup_steps = config.warmup_steps
-            self.min_lr_ratio = config.min_lr_ratio
+            self.min_lr_ratio = config.min_learning_rate_ratio
 
             self._validate_config()
 
