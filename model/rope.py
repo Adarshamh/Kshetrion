@@ -2,18 +2,14 @@
 """
 Kshetrion Rotary Position Embeddings (RoPE).
 
-Provides reusable cosine and sine caches for rotary position encoding.
-
-Design:
-    - Supports even-dimensional attention heads.
-    - Computes frequency values in FP32.
-    - Stores cosine and sine caches in FP32.
-    - Supports different sequence lengths within the configured context.
-    - Uses non-persistent buffers so caches are not stored in checkpoints.
+Implements split-half rotary position embeddings with:
+- FP32 frequency and cache calculations.
+- Dynamic cache extension.
+- Position-offset support.
+- Non-persistent cache buffers.
 """
 
 import logging
-import math
 
 import torch
 import torch.nn as nn
@@ -24,31 +20,21 @@ logger = logging.getLogger(__name__)
 
 class RotaryEmbedding(nn.Module):
     """
-    Rotary Position Embedding implementation.
+    Rotary Position Embeddings.
 
     Args:
-        head_dim: Dimension of each attention head.
-        max_seq_len: Maximum cached sequence length.
+        head_dim: Dimension of each attention head. Must be even.
+        max_seq_len: Initial cache length.
         base: RoPE frequency base.
 
     Complexity:
-        Initialization:
-            Time: O(max_seq_len * head_dim)
-            Space: O(max_seq_len * head_dim)
+        Cache construction:
+            Time: O(S * D)
+            Space: O(S * D)
 
-        Cache extension:
-            Time: O(L * head_dim)
-            Space: O(L * head_dim)
-
-        Forward:
-            Time: O(B * H * T * D)
-            Space: O(T * D)
-
-            B = batch size
-            H = number of attention heads
-            T = sequence length
-            D = head dimension
-            L = requested cache length
+        Forward cache lookup:
+            Time: O(B * S * D)
+            Space: O(S * D) for cached tensors.
     """
 
     def __init__(
@@ -63,72 +49,58 @@ class RotaryEmbedding(nn.Module):
             raise TypeError("head_dim must be an integer.")
 
         if head_dim <= 0 or head_dim % 2 != 0:
-            raise ValueError(
-                "head_dim must be a positive even integer."
-            )
+            raise ValueError("head_dim must be a positive even integer.")
 
-        if (
-            not isinstance(max_seq_len, int)
-            or isinstance(max_seq_len, bool)
-        ):
+        if not isinstance(max_seq_len, int) or isinstance(max_seq_len, bool):
             raise TypeError("max_seq_len must be an integer.")
 
         if max_seq_len <= 0:
-            raise ValueError("max_seq_len must be greater than zero.")
+            raise ValueError("max_seq_len must be positive.")
 
-        if isinstance(base, bool) or not isinstance(base, (int, float)):
+        if not isinstance(base, (int, float)) or isinstance(base, bool):
             raise TypeError("base must be numeric.")
 
-        if not math.isfinite(base) or base <= 0:
-            raise ValueError("base must be finite and greater than zero.")
+        if not torch.isfinite(torch.tensor(float(base))) or base <= 0:
+            raise ValueError("base must be finite and positive.")
 
         self.head_dim = head_dim
-        self.max_seq_len = max_seq_len
         self.base = float(base)
-
-        # Calculate inverse frequencies in FP32.
-        frequency_indices = torch.arange(
-            0,
-            head_dim,
-            2,
-            dtype=torch.float32,
-        )
+        self.max_seq_len_cached = max_seq_len
 
         inverse_frequencies = 1.0 / (
-            self.base ** (frequency_indices / head_dim)
+            self.base
+            ** (
+                torch.arange(0, head_dim, 2, dtype=torch.float32)
+                / head_dim
+            )
         )
 
         self.register_buffer(
-            "inverse_frequencies",
+            "inv_freq",
             inverse_frequencies,
             persistent=False,
         )
 
-        # Initialize reusable cosine and sine caches.
-        self.register_buffer(
-            "cos_cache",
-            torch.empty(0, head_dim // 2, dtype=torch.float32),
-            persistent=False,
+        cos_cache, sin_cache = self._build_cache(
+            seq_len=max_seq_len,
+            device=inverse_frequencies.device,
         )
 
-        self.register_buffer(
-            "sin_cache",
-            torch.empty(0, head_dim // 2, dtype=torch.float32),
-            persistent=False,
+        self.register_buffer("cos_cache", cos_cache, persistent=False)
+        self.register_buffer("sin_cache", sin_cache, persistent=False)
+
+        logger.debug(
+            "Initialized RoPE: head_dim=%d, max_seq_len=%d, base=%g",
+            self.head_dim,
+            self.max_seq_len_cached,
+            self.base,
         )
 
-        self._build_cache(max_seq_len)
-
-        logger.info(
-            "Rotary embedding initialized",
-            extra={
-                "head_dim": head_dim,
-                "max_seq_len": max_seq_len,
-                "base": self.base,
-            },
-        )
-
-    def _build_cache(self, seq_len: int) -> None:
+    def _build_cache(
+        self,
+        seq_len: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Build cosine and sine caches.
 
@@ -139,237 +111,196 @@ class RotaryEmbedding(nn.Module):
 
         positions = torch.arange(
             seq_len,
+            device=device,
             dtype=torch.float32,
-            device=self.inverse_frequencies.device,
         )
 
         frequencies = torch.outer(
             positions,
-            self.inverse_frequencies,
+            self.inv_freq.to(device=device, dtype=torch.float32),
         )
 
-        self.cos_cache = frequencies.cos()
-        self.sin_cache = frequencies.sin()
+        cos_cache = torch.cat((frequencies.cos(), frequencies.cos()), dim=-1)
+        sin_cache = torch.cat((frequencies.sin(), frequencies.sin()), dim=-1)
 
-    def _ensure_cache(self, seq_len: int) -> None:
-        """
-        Extend caches when the requested sequence exceeds cache capacity.
+        return cos_cache, sin_cache
 
-        Cache growth is geometric to avoid frequent reallocations.
+    def _ensure_cache(
+        self,
+        required_seq_len: int,
+        device: torch.device,
+    ) -> None:
+        """Extend the cache geometrically when required."""
 
-        Complexity:
-            Time: O(L * head_dim) when rebuilding.
-            Space: O(L * head_dim) for the resulting caches.
-
-            L = new cache capacity.
-        """
-
-        current_length = self.cos_cache.shape[0]
-
-        if seq_len <= current_length:
+        if (
+            required_seq_len <= self.max_seq_len_cached
+            and self.cos_cache.device == device
+        ):
             return
 
-        new_length = max(
-            seq_len,
-            current_length * 2,
-            self.max_seq_len,
+        new_seq_len = max(
+            required_seq_len,
+            self.max_seq_len_cached * 2,
         )
 
-        self._build_cache(new_length)
+        try:
+            cos_cache, sin_cache = self._build_cache(
+                seq_len=new_seq_len,
+                device=device,
+            )
 
-        logger.info(
-            "RoPE cache extended",
-            extra={
-                "previous_length": current_length,
-                "new_length": new_length,
-            },
-        )
+            self.cos_cache = cos_cache
+            self.sin_cache = sin_cache
+            self.max_seq_len_cached = new_seq_len
+
+            logger.debug(
+                "Extended RoPE cache: seq_len=%d, device=%s",
+                new_seq_len,
+                device,
+            )
+
+        except Exception:
+            logger.exception(
+                "Failed to extend RoPE cache: required_seq_len=%d, device=%s",
+                required_seq_len,
+                device,
+            )
+            raise
 
     def forward(
         self,
-        seq_len: int,
-        offset: int = 0,
-        dtype: torch.dtype | None = None,
+        x: torch.Tensor,
+        position_offset: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        Retrieve cosine and sine values for a sequence.
+        Return cosine and sine embeddings for the requested positions.
 
         Args:
-            seq_len: Number of positions required.
-            offset: Starting position in the cache.
-            dtype: Optional output dtype.
+            x: Tensor shaped (batch, heads, sequence, head_dim).
+            position_offset: Starting position.
 
         Returns:
-            Tuple containing cosine and sine tensors,
-            each with shape (1, 1, seq_len, head_dim // 2).
+            Cosine and sine tensors shaped (1, 1, sequence, head_dim).
 
         Complexity:
-            Time: O(1) for slicing cached values.
-            Space: O(seq_len * head_dim).
+            Time: O(sequence * head_dim) for cache construction,
+                  O(sequence * head_dim) for slicing.
+            Space: O(sequence * head_dim) for returned cache slices.
         """
 
-        if not isinstance(seq_len, int) or isinstance(seq_len, bool):
-            raise TypeError("seq_len must be an integer.")
-
-        if not isinstance(offset, int) or isinstance(offset, bool):
-            raise TypeError("offset must be an integer.")
-
-        if seq_len <= 0:
-            raise ValueError("seq_len must be greater than zero.")
-
-        if offset < 0:
-            raise ValueError("offset cannot be negative.")
-
-        end_position = offset + seq_len
-
         try:
-            self._ensure_cache(end_position)
+            if x.ndim != 4:
+                raise ValueError(
+                    "RoPE input must have shape (batch, heads, sequence, head_dim)."
+                )
 
-            cos = self.cos_cache[offset:end_position]
-            sin = self.sin_cache[offset:end_position]
+            if x.shape[-1] != self.head_dim:
+                raise ValueError(
+                    f"Expected head_dim={self.head_dim}, "
+                    f"received {x.shape[-1]}."
+                )
 
-            cos = cos.unsqueeze(0).unsqueeze(0)
-            sin = sin.unsqueeze(0).unsqueeze(0)
+            if not isinstance(position_offset, int) or isinstance(
+                position_offset, bool
+            ):
+                raise TypeError("position_offset must be an integer.")
 
-            if dtype is not None:
-                cos = cos.to(dtype=dtype)
-                sin = sin.to(dtype=dtype)
+            if position_offset < 0:
+                raise ValueError("position_offset cannot be negative.")
+
+            seq_len = x.shape[-2]
+            required_seq_len = position_offset + seq_len
+
+            self._ensure_cache(required_seq_len, x.device)
+
+            cos = self.cos_cache[
+                position_offset:required_seq_len
+            ].unsqueeze(0).unsqueeze(0)
+
+            sin = self.sin_cache[
+                position_offset:required_seq_len
+            ].unsqueeze(0).unsqueeze(0)
 
             return cos, sin
 
         except Exception:
             logger.exception(
-                "Failed to retrieve RoPE values",
-                extra={
-                    "seq_len": seq_len,
-                    "offset": offset,
-                    "device": str(self.cos_cache.device),
-                },
+                "RoPE forward failed: input_shape=%s, position_offset=%s",
+                getattr(x, "shape", None),
+                position_offset,
             )
             raise
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
     """
-    Rotate the two halves of the final dimension.
+    Rotate tensor halves for split-half RoPE.
 
-    Input:
-        (..., head_dim)
-
-    Output:
-        (..., head_dim)
+    Input shape: (..., head_dim)
 
     Complexity:
-        Time: O(N * D)
-        Space: O(N * D)
-
-        N = product of preceding dimensions.
-        D = final dimension.
+        Time: O(N)
+        Space: O(N)
     """
 
-    if not isinstance(x, torch.Tensor):
-        raise TypeError("x must be a torch.Tensor.")
-
-    if x.ndim < 1:
-        raise ValueError("x must have at least one dimension.")
-
     if x.shape[-1] % 2 != 0:
-        raise ValueError("Final dimension must be even.")
+        raise ValueError("The final dimension must be even.")
 
-    half_dim = x.shape[-1] // 2
+    first_half, second_half = x.chunk(2, dim=-1)
 
-    x1 = x[..., :half_dim]
-    x2 = x[..., half_dim:]
-
-    return torch.cat((-x2, x1), dim=-1)
+    return torch.cat(
+        (-second_half, first_half),
+        dim=-1,
+    )
 
 
 def apply_rotary_embedding(
-    x: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Apply rotary positional encoding to query or key tensors.
+    Apply RoPE to query and key tensors.
 
     Args:
-        x: Tensor with shape (B, H, T, D).
-        cos: Cosine cache with shape (1, 1, T, D // 2).
-        sin: Sine cache with shape (1, 1, T, D // 2).
+        q: Query tensor (B, Hq, T, D).
+        k: Key tensor (B, Hkv, T, D).
+        cos: Cosine embeddings.
+        sin: Sine embeddings.
 
     Returns:
-        Rotated tensor with shape (B, H, T, D).
+        Rotated query and key tensors.
 
     Complexity:
-        Time: O(B * H * T * D)
-        Space: O(B * H * T * D)
+        Time: O(B * (Hq + Hkv) * T * D)
+        Space: O(B * (Hq + Hkv) * T * D)
     """
 
-    if not isinstance(x, torch.Tensor):
-        raise TypeError("x must be a torch.Tensor.")
+    if q.ndim != 4 or k.ndim != 4:
+        raise ValueError("Query and key tensors must be four-dimensional.")
 
-    if not isinstance(cos, torch.Tensor):
-        raise TypeError("cos must be a torch.Tensor.")
-
-    if not isinstance(sin, torch.Tensor):
-        raise TypeError("sin must be a torch.Tensor.")
-
-    if x.ndim != 4:
-        raise ValueError("x must have shape (B, H, T, D).")
-
-    if not x.is_floating_point():
-        raise TypeError("x must use a floating-point dtype.")
-
-    if x.shape[-1] % 2 != 0:
-        raise ValueError("Head dimension must be even.")
-
-    expected_shape = (
-        1,
-        1,
-        x.shape[-2],
-        x.shape[-1] // 2,
-    )
-
-    if tuple(cos.shape) != expected_shape:
+    if q.shape[-2:] != k.shape[-2:]:
         raise ValueError(
-            f"Expected cos shape {expected_shape}, "
-            f"received {tuple(cos.shape)}."
+            "Query and key sequence lengths and head dimensions must match."
         )
 
-    if tuple(sin.shape) != expected_shape:
-        raise ValueError(
-            f"Expected sin shape {expected_shape}, "
-            f"received {tuple(sin.shape)}."
-        )
+    if q.device != k.device:
+        raise ValueError("Query and key must be on the same device.")
 
-    if cos.device != x.device or sin.device != x.device:
-        raise ValueError(
-            "x, cos and sin must be on the same device."
-        )
+    if q.dtype != k.dtype:
+        raise ValueError("Query and key must have the same dtype.")
 
-    try:
-        original_dtype = x.dtype
+    if cos.shape[-1] != q.shape[-1] or sin.shape[-1] != q.shape[-1]:
+        raise ValueError("RoPE cache dimension does not match head dimension.")
 
-        # RoPE uses the split-half rotation convention.
-        x_float = x.float()
+    if cos.shape != sin.shape:
+        raise ValueError("Cosine and sine cache shapes must match.")
 
-        cos_float = torch.cat((cos, cos), dim=-1).float()
-        sin_float = torch.cat((sin, sin), dim=-1).float()
+    cos = cos.to(device=q.device, dtype=q.dtype)
+    sin = sin.to(device=q.device, dtype=q.dtype)
 
-        rotated = (
-            x_float * cos_float
-            + rotate_half(x_float) * sin_float
-        )
+    q_rotated = (q * cos) + (rotate_half(q) * sin)
+    k_rotated = (k * cos) + (rotate_half(k) * sin)
 
-        return rotated.to(dtype=original_dtype)
-
-    except Exception:
-        logger.exception(
-            "Failed to apply rotary positional embedding",
-            extra={
-                "input_shape": tuple(x.shape),
-                "input_dtype": str(x.dtype),
-                "device": str(x.device),
-            },
-        )
-        raise
+    return q_rotated, k_rotated

@@ -3,22 +3,14 @@
 Kshetrion SwiGLU Feed-Forward Network.
 
 Implements a gated feed-forward network using:
-    - SiLU activation
-    - Gate projection
-    - Up projection
-    - Down projection
+    SwiGLU(x) = Down(SiLU(Gate(x)) * Up(x))
 
-Architecture:
-    hidden_size: 384
-    intermediate_size: 960
-
-Formula:
-    output = Down(SiLU(Gate(x)) * Up(x))
-
-Numerical policy:
-    - Uses PyTorch native operations.
-    - Preserves input dtype according to PyTorch module execution.
-    - Leaves mixed-precision handling to the training configuration.
+Features:
+- Separate gate and up projections.
+- SiLU activation.
+- Configurable intermediate dimension.
+- Optional linear biases.
+- Structured error logging.
 """
 
 import logging
@@ -36,46 +28,48 @@ class SwiGLU(nn.Module):
     SwiGLU Feed-Forward Network.
 
     Args:
-        hidden_size: Input and output feature dimension.
-        intermediate_size: Internal expansion dimension.
-        bias: Whether linear projections use bias.
+        hidden_size:
+            Input and output feature dimension.
+
+        intermediate_size:
+            Internal feed-forward dimension.
+
+        bias:
+            Whether linear projections use bias.
 
     Complexity:
-        Initialization:
-            Time: O(hidden_size * intermediate_size)
-            Space: O(hidden_size * intermediate_size)
+        Time:
+            O(B * T * H * I)
 
-        Forward:
-            Time: O(B * T * hidden_size * intermediate_size)
-            Space: O(B * T * intermediate_size)
+        Space:
+            O(B * T * I)
 
-        B = batch size
-        T = sequence length
+        Where:
+            B = batch size
+            T = sequence length
+            H = hidden size
+            I = intermediate size
     """
 
     def __init__(
         self,
-        hidden_size: int = 384,
-        intermediate_size: int = 960,
+        hidden_size: int,
+        intermediate_size: int,
         bias: bool = False,
     ) -> None:
         super().__init__()
 
-        if not isinstance(hidden_size, int) or isinstance(hidden_size, bool):
-            raise TypeError("hidden_size must be an integer.")
+        dimensions = {
+            "hidden_size": hidden_size,
+            "intermediate_size": intermediate_size,
+        }
 
-        if not isinstance(intermediate_size, int) or isinstance(
-            intermediate_size, bool
-        ):
-            raise TypeError("intermediate_size must be an integer.")
+        for name, value in dimensions.items():
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f"{name} must be an integer.")
 
-        if hidden_size <= 0:
-            raise ValueError("hidden_size must be greater than zero.")
-
-        if intermediate_size <= 0:
-            raise ValueError(
-                "intermediate_size must be greater than zero."
-            )
+            if value <= 0:
+                raise ValueError(f"{name} must be positive.")
 
         if not isinstance(bias, bool):
             raise TypeError("bias must be a boolean.")
@@ -83,87 +77,95 @@ class SwiGLU(nn.Module):
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
 
-        # Gate projection.
         self.gate_proj = nn.Linear(
             hidden_size,
             intermediate_size,
             bias=bias,
         )
 
-        # Up projection.
         self.up_proj = nn.Linear(
             hidden_size,
             intermediate_size,
             bias=bias,
         )
 
-        # Down projection.
         self.down_proj = nn.Linear(
             intermediate_size,
             hidden_size,
             bias=bias,
         )
 
-        logger.info(
-            "SwiGLU initialized",
-            extra={
-                "hidden_size": hidden_size,
-                "intermediate_size": intermediate_size,
-                "bias": bias,
-            },
+        logger.debug(
+            "Initialized SwiGLU: hidden_size=%d, intermediate_size=%d, "
+            "bias=%s",
+            hidden_size,
+            intermediate_size,
+            bias,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Apply the SwiGLU feed-forward transformation.
+        Apply the SwiGLU transformation.
 
         Args:
-            x: Floating-point tensor with shape (..., hidden_size).
+            x:
+                Input tensor shaped (..., hidden_size).
 
         Returns:
-            Tensor with shape (..., hidden_size).
+            Output tensor with the same shape as x.
 
         Complexity:
-            Time: O(N * hidden_size * intermediate_size)
-            Space: O(N * intermediate_size)
+            Time: O(N * H * I)
+            Space: O(N * I)
 
-            N = product of all dimensions preceding the final dimension.
+            N represents the product of all leading dimensions.
         """
 
-        if not isinstance(x, torch.Tensor):
-            raise TypeError("SwiGLU input must be a torch.Tensor.")
-
-        if x.ndim < 1:
-            raise ValueError(
-                "SwiGLU input must have at least one dimension."
-            )
-
-        if x.shape[-1] != self.hidden_size:
-            raise ValueError(
-                f"Expected final dimension {self.hidden_size}, "
-                f"received {x.shape[-1]}."
-            )
-
-        if not x.is_floating_point():
-            raise TypeError(
-                "SwiGLU input must use a floating-point dtype."
-            )
-
         try:
-            gate = F.silu(self.gate_proj(x))
+            if not isinstance(x, torch.Tensor):
+                raise TypeError(
+                    "SwiGLU input must be a torch.Tensor."
+                )
+
+            if x.ndim < 1:
+                raise ValueError(
+                    "SwiGLU input must have at least one dimension."
+                )
+
+            if x.shape[-1] != self.hidden_size:
+                raise ValueError(
+                    f"Expected final dimension {self.hidden_size}, "
+                    f"received {x.shape[-1]}."
+                )
+
+            if not x.is_floating_point():
+                raise TypeError(
+                    "SwiGLU input must have a floating-point dtype."
+                )
+
+            if x.device != self.gate_proj.weight.device:
+                raise ValueError(
+                    "Input and SwiGLU parameters must use the same device."
+                )
+
+            # Gated activation.
+            gate = self.gate_proj(x)
             up = self.up_proj(x)
 
-            hidden = gate * up
+            activated_gate = F.silu(gate)
 
-            return self.down_proj(hidden)
+            # Element-wise gated multiplication.
+            hidden = activated_gate * up
+
+            # Project back to model hidden dimension.
+            output = self.down_proj(hidden)
+
+            return output
 
         except Exception:
             logger.exception(
-                "SwiGLU forward pass failed",
-                extra={
-                    "input_shape": tuple(x.shape),
-                    "input_dtype": str(x.dtype),
-                    "device": str(x.device),
-                },
+                "SwiGLU forward failed: input_shape=%s, input_dtype=%s",
+                getattr(x, "shape", None),
+                getattr(x, "dtype", None),
             )
             raise

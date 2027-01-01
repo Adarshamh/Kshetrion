@@ -1,0 +1,11 @@
+
+--extra-index-url https://download.pytorch.org/whl/cu124
+
+# Deep Learning - NVIDIA CUDA 12.4
+torch==2.6.0+cu124
+
+# Numerical computing
+numpy>=1.26,<2.0
+
+# Tokenizer
+tokenizers==0.21.0
